@@ -38,13 +38,22 @@ app.get('/api/health', (req, res) => {
 });
 
 // Serve frontend build 
-const frontendPath = path.join(__dirname, "../frontend/dist");
+const fs = require("fs");
 
-app.use(express.static(frontendPath));
+const frontendPath = path.join(__dirname, "..", "frontend", "dist");
 
-app.get("*", (req, res) => {
-  res.sendFile(path.join(frontendPath, "index.html"));
-});
+// Check if build exists
+if (fs.existsSync(frontendPath)) {
+  console.log("Serving frontend from:", frontendPath);
+
+  app.use(express.static(frontendPath));
+
+  app.get("*", (req, res) => {
+    res.sendFile(path.join(frontendPath, "index.html"));
+  });
+} else {
+  console.log("Frontend build NOT found ❌");
+}
 
 // Global error handler
 app.use((err, req, res, next) => {
