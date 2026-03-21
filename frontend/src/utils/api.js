@@ -1,4 +1,5 @@
 import axios from 'axios';
+const BASE_URL = "https://careermate-zowc.onrender.com";
 
 const api = axios.create({
   baseURL: '/api',
