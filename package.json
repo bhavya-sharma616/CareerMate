@@ -2,7 +2,9 @@
   "name": "career-ai",
   "version": "1.0.0",
   "description": "AI-Powered Resume Analyzer & Career Planner — MERN Stack",
+  "main": "backend/server.js",
   "scripts": {
+    "start": "node backend/server.js",
     "install:all": "cd backend && npm install && cd ../frontend && npm install",
     "dev:backend": "cd backend && npm run dev",
     "dev:frontend": "cd frontend && npm run dev",
