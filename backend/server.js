@@ -40,10 +40,10 @@ app.get('/api/health', (req, res) => {
 // Serve frontend build 
 const __dirnameResolved = path.resolve();
 
-app.use(express.static(path.join(__dirnameResolved, "../frontend/dist")));
+app.use(express.static(path.join(__dirnameResolved, "/frontend/dist")));
 
 app.get("*", (req, res) => {
-  res.sendFile(path.join(__dirnameResolved, "../frontend/dist", "index.html"));
+  res.sendFile(path.join(__dirnameResolved, "/frontend/dist", "index.html"));
 });
 
 // Global error handler
