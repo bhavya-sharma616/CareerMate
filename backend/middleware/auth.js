@@ -17,6 +17,8 @@ const protect = async (req, res, next) => {
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     req.user = await User.findById(decoded.id).select('-password');
+    console.log('AUTH HEADER:', req.headers.authorization);
+    console.log('JWT SECRET EXISTS:', !!process.env.JWT_SECRET);
     
     if (!req.user) {
       const error = new Error('User not found');

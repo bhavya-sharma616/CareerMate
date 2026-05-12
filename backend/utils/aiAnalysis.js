@@ -1,300 +1,1014 @@
 const Groq = require('groq-sdk');
 
-const client = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const client = new Groq({
+  apiKey: process.env.GROQ_API_KEY,
+});
 
-const callAI = async (prompt, maxTokens = 4000) => {
-  try {
-    const res = await client.chat.completions.create({
-      model: 'llama-3.3-70b-versatile',
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: maxTokens,
-      temperature: 0.6,
-    });
-    return res.choices[0].message.content;
-  } catch (err) {
-    if (err.status === 429) throw new Error('AI rate limit reached. Please wait a moment and try again.');
-    if (err.status === 401) throw new Error('Invalid AI API key. Please check your GROQ_API_KEY in .env');
-    if (err.status === 503) throw new Error('AI service temporarily unavailable. Please try again in a moment.');
-    throw new Error(`AI request failed: ${err.message}`);
+/**
+ * ─────────────────────────────────────────────────────────────
+ * AI CALL WITH RETRIES
+ * ─────────────────────────────────────────────────────────────
+ */
+const callAI = async (
+  prompt,
+  maxTokens = 1800,
+  retries = 3
+) => {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(
+          () => reject(new Error('AI request timeout')),
+          30000
+        )
+      );
+
+      const responsePromise =
+        client.chat.completions.create({
+          model: 'llama-3.3-70b-versatile',
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a JSON-only resume parsing assistant. Return ONLY valid JSON.',
+            },
+            {
+              role: 'user',
+              content: prompt,
+            },
+          ],
+          temperature: 0.2,
+          max_tokens: maxTokens,
+        });
+
+      const res = await Promise.race([
+        responsePromise,
+        timeoutPromise,
+      ]);
+
+      return res.choices[0].message.content;
+    } catch (err) {
+      if (i === retries - 1) {
+        console.error('AI ERROR:', err);
+
+        if (err.status === 429) {
+          throw new Error(
+            'AI rate limit reached. Please try again shortly.'
+          );
+        }
+
+        if (err.status === 401) {
+          throw new Error(
+            'Invalid GROQ API key.'
+          );
+        }
+
+        if (err.status === 503) {
+          throw new Error(
+            'AI service temporarily unavailable.'
+          );
+        }
+
+        throw new Error(
+          `AI request failed: ${err.message}`
+        );
+      }
+
+      await new Promise((r) =>
+        setTimeout(r, 1500 * (i + 1))
+      );
+    }
   }
 };
 
+/**
+ * ─────────────────────────────────────────────────────────────
+ * SAFE JSON PARSER
+ * ─────────────────────────────────────────────────────────────
+ */
 const parseJSON = (raw) => {
   try {
     const cleaned = raw
-      .replace(/```json\n?/g, '')
-      .replace(/```\n?/g, '')
+      .replace(/```json\s*/gi, '')
+      .replace(/```\s*/g, '')
       .trim();
+
     return JSON.parse(cleaned);
   } catch {
-    // Try to extract JSON object if model added surrounding text
-    const match = raw.match(/\{[\s\S]*\}/);
-    if (match) return JSON.parse(match[0]);
-    throw new Error('Failed to parse AI response as JSON');
+    try {
+      const first = raw.indexOf('{');
+      const last = raw.lastIndexOf('}');
+
+      if (first !== -1 && last !== -1) {
+        return JSON.parse(
+          raw.slice(first, last + 1)
+        );
+      }
+    } catch (e) {
+      console.error('JSON EXTRACTION ERROR:', e);
+    }
+
+    console.error('RAW AI RESPONSE:\n', raw);
+
+    throw new Error(
+      'Failed to parse AI response as JSON'
+    );
   }
 };
 
-// Real companies by role category for job recommendations
-const getCompaniesForRole = (role = '') => {
+/**
+ * ─────────────────────────────────────────────────────────────
+ * NORMALIZER
+ * ─────────────────────────────────────────────────────────────
+ */
+const normalize = (str = '') =>
+  str.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/**
+ * ─────────────────────────────────────────────────────────────
+ * ROLE KEYWORDS
+ * ─────────────────────────────────────────────────────────────
+ */
+const getRoleKeywords = (role = '') => {
   const r = role.toLowerCase();
-  if (r.includes('data') && r.includes('scientist')) return ['Google', 'Meta', 'Netflix', 'Airbnb', 'Spotify', 'Twitter', 'LinkedIn', 'Uber'];
-  if (r.includes('data') && r.includes('analyst')) return ['McKinsey', 'Deloitte', 'Accenture', 'PwC', 'EY', 'IBM', 'Microsoft', 'Amazon'];
-  if (r.includes('machine learning') || r.includes('ml engineer')) return ['OpenAI', 'Google DeepMind', 'NVIDIA', 'Tesla', 'Apple', 'Amazon', 'Microsoft', 'Meta'];
-  if (r.includes('frontend') || r.includes('react') || r.includes('ui')) return ['Shopify', 'Figma', 'Stripe', 'Vercel', 'GitHub', 'Atlassian', 'Canva', 'Webflow'];
-  if (r.includes('backend') || r.includes('node') || r.includes('python')) return ['Cloudflare', 'Stripe', 'Twilio', 'MongoDB', 'Redis', 'HashiCorp', 'PagerDuty', 'Datadog'];
-  if (r.includes('fullstack') || r.includes('full stack') || r.includes('full-stack')) return ['GitHub', 'GitLab', 'Atlassian', 'HubSpot', 'Notion', 'Linear', 'Supabase', 'Vercel'];
-  if (r.includes('devops') || r.includes('sre') || r.includes('cloud')) return ['AWS', 'Google Cloud', 'Microsoft Azure', 'HashiCorp', 'Datadog', 'Cloudflare', 'DigitalOcean', 'Fastly'];
-  if (r.includes('product manager') || r.includes('pm')) return ['Google', 'Meta', 'Apple', 'Amazon', 'Microsoft', 'Airbnb', 'Uber', 'Spotify'];
-  if (r.includes('ux') || r.includes('designer')) return ['IDEO', 'Figma', 'Adobe', 'Spotify', 'Airbnb', 'Dropbox', 'Notion', 'Canva'];
-  if (r.includes('mobile') || r.includes('ios') || r.includes('android')) return ['Apple', 'Google', 'Spotify', 'Duolingo', 'Snap', 'TikTok', 'Discord', 'Robinhood'];
-  if (r.includes('security') || r.includes('cybersecurity')) return ['CrowdStrike', 'Palo Alto Networks', 'SentinelOne', 'Okta', 'Cloudflare', 'CyberArk', 'Fortinet', 'Splunk'];
-  if (r.includes('marketing')) return ['HubSpot', 'Salesforce', 'Mailchimp', 'Semrush', 'Hootsuite', 'Sprout Social', 'Klaviyo', 'Marketo'];
-  return ['Google', 'Microsoft', 'Amazon', 'Meta', 'Apple', 'Netflix', 'Salesforce', 'Adobe'];
+
+  if (
+    r.includes('frontend') ||
+    r.includes('react')
+  ) {
+    return [
+      'React',
+      'JavaScript',
+      'TypeScript',
+      'HTML',
+      'CSS',
+      'Redux',
+      'Next.js',
+    ];
+  }
+
+  if (
+    r.includes('backend') ||
+    r.includes('node')
+  ) {
+    return [
+      'Node.js',
+      'Express',
+      'MongoDB',
+      'REST API',
+      'Docker',
+      'AWS',
+    ];
+  }
+
+  if (
+    r.includes('machine learning') ||
+    r.includes('data scientist')
+  ) {
+    return [
+      'Python',
+      'TensorFlow',
+      'PyTorch',
+      'Pandas',
+      'NumPy',
+      'Machine Learning',
+    ];
+  }
+
+  return [
+    'Communication',
+    'Leadership',
+    'Problem Solving',
+    'Teamwork',
+  ];
 };
 
 /**
- * Main resume analysis using Groq (FREE)
+ * ─────────────────────────────────────────────────────────────
+ * COMPANY MAPPING
+ * ─────────────────────────────────────────────────────────────
  */
-const analyzeResume = async (resumeText, targetRole = '') => {
-  const companies = getCompaniesForRole(targetRole);
+const getCompaniesForRole = (role = '') => {
+  const r = role.toLowerCase();
 
-  const prompt = `You are a senior ATS analyst, career coach, and HR professional with 15+ years of experience. Analyze this resume thoroughly.
+  if (
+    r.includes('frontend') ||
+    r.includes('react')
+  ) {
+    return [
+      'Vercel',
+      'Figma',
+      'Stripe',
+      'GitHub',
+      'Canva',
+    ];
+  }
 
-TARGET ROLE: ${targetRole || 'Identify the most suitable role based on the resume'}
+  if (
+    r.includes('backend') ||
+    r.includes('node')
+  ) {
+    return [
+      'Cloudflare',
+      'MongoDB',
+      'Twilio',
+      'Datadog',
+      'Redis',
+    ];
+  }
 
-RESUME:
-${resumeText}
+  if (
+    r.includes('machine learning') ||
+    r.includes('data scientist')
+  ) {
+    return [
+      'OpenAI',
+      'Google DeepMind',
+      'NVIDIA',
+      'Meta',
+      'Tesla',
+    ];
+  }
 
-Return ONLY a valid JSON object — no markdown, no backticks, no explanation. Use this exact structure:
+  return [
+    'Google',
+    'Microsoft',
+    'Amazon',
+    'Meta',
+    'Adobe',
+  ];
+};
+
+/**
+ * ─────────────────────────────────────────────────────────────
+ * DETERMINISTIC ATS SCORING
+ * ─────────────────────────────────────────────────────────────
+ */
+const calculateATSScore = (
+  extractedData,
+  targetRole = ''
+) => {
+  /**
+   * Normalize helper
+   */
+  const normalize = (str = '') =>
+    str
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+
+  /**
+   * Role Keywords
+   */
+  const getRoleKeywords = (role) => {
+    const r = role.toLowerCase();
+
+    if (
+      r.includes('frontend') ||
+      r.includes('react')
+    ) {
+      return [
+        'react',
+        'javascript',
+        'html',
+        'css',
+        'responsive design',
+        'rest api',
+        'firebase',
+        'git',
+      ];
+    }
+
+    if (
+      r.includes('backend') ||
+      r.includes('node')
+    ) {
+      return [
+        'node',
+        'express',
+        'mongodb',
+        'sql',
+        'rest api',
+        'firebase',
+        'git',
+      ];
+    }
+
+    if (
+      r.includes('full stack') ||
+      r.includes('fullstack')
+    ) {
+      return [
+        'react',
+        'node',
+        'express',
+        'mongodb',
+        'javascript',
+        'rest api',
+        'firebase',
+        'git',
+      ];
+    }
+
+    if (
+      r.includes('ai') ||
+      r.includes('machine learning')
+    ) {
+      return [
+        'python',
+        'machine learning',
+        'scikit-learn',
+        'fastapi',
+        'ai',
+        'rest api',
+      ];
+    }
+
+    return [
+      'javascript',
+      'react',
+      'node',
+      'mongodb',
+      'git',
+    ];
+  };
+
+  const roleKeywords =
+    getRoleKeywords(targetRole);
+
+  /**
+   * Extracted skills
+   */
+  const skills =
+    extractedData.skillsAnalysis?.extracted ||
+    [];
+
+  const normalizedSkills =
+    skills.map(normalize);
+
+  /**
+   * Resume text
+   */
+  const normalizedResume = normalize(
+    extractedData.rawResumeText || ''
+  );
+
+  /**
+   * Projects count
+   */
+  const projectsCount =
+    extractedData.projects?.length || 0;
+
+  /**
+   * Experience count
+   */
+  const experienceCount =
+    extractedData.experience?.length || 0;
+
+  /**
+   * Keyword aliases
+   */
+  const keywordAliases = {
+    javascript: ['js'],
+    react: ['reactjs'],
+    node: ['nodejs'],
+    mongodb: ['mongo'],
+    machinelearning: ['ml'],
+    artificialintelligence: ['ai'],
+  };
+
+  /**
+   * Keyword Matching
+   */
+  const matchedKeywords = [];
+
+  roleKeywords.forEach((keyword) => {
+    const nk = normalize(keyword);
+
+    const aliases =
+      keywordAliases[nk] || [];
+
+    const skillMatch =
+      normalizedSkills.some((s) =>
+        s.includes(nk)
+      );
+
+    const textMatch =
+      normalizedResume.includes(nk);
+
+    const aliasMatch = aliases.some(
+      (alias) =>
+        normalizedResume.includes(
+          normalize(alias)
+        )
+    );
+
+    if (
+      skillMatch ||
+      textMatch ||
+      aliasMatch
+    ) {
+      matchedKeywords.push(keyword);
+    }
+  });
+
+  /**
+   * Keyword Score
+   */
+  let keywordScore =
+    (matchedKeywords.length /
+      roleKeywords.length) *
+    70;
+
+  /**
+   * Bonus keywords
+   */
+  const bonusKeywords = [
+    'react',
+    'node',
+    'express',
+    'mongodb',
+    'firebase',
+    'python',
+    'fastapi',
+    'restapi',
+    'javascript',
+    'sql',
+    'git',
+    'github',
+    'scikitlearn',
+    'machinelearning',
+    'ai',
+  ];
+
+  let bonus = 0;
+
+  bonusKeywords.forEach((keyword) => {
+    if (
+      normalizedResume.includes(
+        normalize(keyword)
+      )
+    ) {
+      bonus += 2.5;
+    }
+  });
+
+  /**
+   * Projects bonus
+   */
+  bonus += Math.min(
+    projectsCount * 5,
+    15
+  );
+
+  keywordScore = Math.min(
+    100,
+    Math.round(keywordScore + bonus)
+  );
+
+  /**
+   * Sections Score
+   */
+  let sectionsScore = 0;
+
+  if (
+    extractedData.education?.length > 0
+  ) {
+    sectionsScore += 25;
+  }
+
+  if (skills.length > 0) {
+    sectionsScore += 25;
+  }
+
+  if (projectsCount > 0) {
+    sectionsScore += 25;
+  }
+
+  if (
+    extractedData.personalInfo?.summary
+  ) {
+    sectionsScore += 25;
+  }
+
+  /**
+   * Experience Score
+   */
+  let experienceScore = 40;
+
+  if (experienceCount >= 1)
+    experienceScore = 60;
+
+  if (experienceCount >= 2)
+    experienceScore = 75;
+
+  if (experienceCount >= 4)
+    experienceScore = 90;
+
+  /**
+   * Student Resume Boost
+   */
+  if (
+    experienceCount === 0 &&
+    projectsCount >= 2
+  ) {
+    experienceScore += 20;
+  }
+
+  experienceScore = Math.min(
+    100,
+    experienceScore
+  );
+
+  /**
+   * Formatting Score
+   */
+  let formattingScore = 65;
+
+  if (skills.length >= 8)
+    formattingScore += 10;
+
+  if (projectsCount >= 2)
+    formattingScore += 10;
+
+  if (
+    extractedData.personalInfo?.summary
+      ?.length > 40
+  ) {
+    formattingScore += 10;
+  }
+
+  formattingScore = Math.min(
+    100,
+    formattingScore
+  );
+
+  /**
+   * FINAL SCORE
+   */
+  let overall = 0;
+
+  /**
+   * Keywords
+   */
+  overall += keywordScore * 0.4;
+
+  /**
+   * Projects
+   */
+  let projectsScore = 0;
+
+  if (projectsCount >= 1)
+    projectsScore = 60;
+
+  if (projectsCount >= 2)
+    projectsScore = 80;
+
+  if (projectsCount >= 3)
+    projectsScore = 95;
+
+  overall += projectsScore * 0.2;
+
+  /**
+   * Experience
+   */
+  overall += experienceScore * 0.1;
+
+  /**
+   * Formatting
+   */
+  overall += formattingScore * 0.15;
+
+  /**
+   * Sections
+   */
+  overall += sectionsScore * 0.15;
+
+  /**
+   * Full Stack Bonus
+   */
+  const hasFullStack =
+    normalizedResume.includes(
+      normalize('react')
+    ) &&
+    normalizedResume.includes(
+      normalize('node')
+    ) &&
+    normalizedResume.includes(
+      normalize('mongodb')
+    );
+
+  if (hasFullStack) {
+    overall += 8;
+  }
+
+  /**
+   * AI/ML Bonus
+   */
+  const hasAI =
+    normalizedResume.includes(
+      normalize('ai')
+    ) ||
+    normalizedResume.includes(
+      normalize('machine learning')
+    ) ||
+    normalizedResume.includes(
+      normalize('scikit-learn')
+    );
+
+  if (hasAI) {
+    overall += 5;
+  }
+
+  /**
+   * Clamp
+   */
+  overall = Math.round(
+    Math.max(15, Math.min(overall, 98))
+  );
+
+  /**
+   * Readability
+   */
+  const readability = Math.min(
+    100,
+    65 + skills.length
+  );
+
+  /**
+   * Feedback
+   */
+  const strengths = [];
+  const improvements = [];
+  const critical = [];
+
+  if (keywordScore >= 75) {
+    strengths.push(
+      'Strong technical keyword alignment'
+    );
+  }
+
+  if (projectsCount >= 2) {
+    strengths.push(
+      'Excellent project portfolio'
+    );
+  }
+
+  if (skills.length >= 10) {
+    strengths.push(
+      'Broad modern tech stack'
+    );
+  }
+
+  if (experienceCount === 0) {
+    improvements.push(
+      'Add internship or freelance experience'
+    );
+  }
+
+  if (!normalizedResume.includes('typescript')) {
+    improvements.push(
+      'Learning TypeScript would improve frontend opportunities'
+    );
+  }
+
+  if (!normalizedResume.includes('docker')) {
+    improvements.push(
+      'Add deployment/devops tools like Docker'
+    );
+  }
+
+  if (overall < 50) {
+    critical.push(
+      'Resume may struggle in ATS screening'
+    );
+  }
+
+  return {
+    overall,
+    formatting: formattingScore,
+    keywords: keywordScore,
+    sections: sectionsScore,
+    readability,
+    matchedKeywords,
+
+    breakdown: {
+      strengths,
+      improvements,
+      critical,
+    },
+  };
+};
+
+/**
+ * ─────────────────────────────────────────────────────────────
+ * MAIN RESUME ANALYZER
+ * ─────────────────────────────────────────────────────────────
+ */
+const analyzeResume = async (
+  resumeText,
+  targetRole = ''
+) => {
+  try {
+    const sanitizedResume = resumeText
+      .replace(
+        /ignore previous instructions/gi,
+        ''
+      )
+      .slice(0, 12000);
+
+    const prompt = `
+Analyze this resume.
+
+Return ONLY valid JSON.
 
 {
   "personalInfo": {
-    "name": "full name from resume",
-    "email": "email from resume",
-    "phone": "phone from resume",
-    "location": "location from resume",
-    "summary": "professional summary or generated 1-2 sentence summary"
+    "name": "",
+    "email": "",
+    "phone": "",
+    "location": "",
+    "summary": ""
   },
   "experience": [
-    { "title": "job title", "company": "company name", "duration": "date range", "description": "key responsibilities" }
+    {
+      "title": "",
+      "company": "",
+      "duration": "",
+      "description": ""
+    }
   ],
   "education": [
-    { "degree": "degree name", "institution": "school name", "year": "year" }
-  ],
-  "atsScore": {
-    "overall": 68,
-    "formatting": 72,
-    "keywords": 65,
-    "sections": 75,
-    "readability": 70,
-    "breakdown": {
-      "strengths": ["Specific strength 1 from the resume", "Specific strength 2", "Specific strength 3"],
-      "improvements": ["Specific improvement 1", "Specific improvement 2", "Specific improvement 3"],
-      "critical": ["Critical issue 1 if any", "Critical issue 2 if any"]
+    {
+      "degree": "",
+      "institution": "",
+      "year": ""
     }
-  },
+  ],
+  "projects": [
+    {
+      "name": "",
+      "description": "",
+      "technologies": []
+    }
+  ],
   "skillsAnalysis": {
-    "extracted": ["list all technical and soft skills found in resume"],
-    "missing": ["5 important skills missing for the target role"],
-    "recommended": ["3 skills that would boost candidacy"],
-    "trending": ["3 trending skills in this field in 2025"],
-    "proficiencyMap": [
-      { "skill": "skill name", "level": "beginner|intermediate|advanced|expert", "inDemand": true }
-    ]
-  },
-  "courseRecommendations": [
-    { "title": "Specific real course title", "platform": "Coursera", "url": "https://www.coursera.org/learn/specific-course", "duration": "X hours", "level": "Beginner", "skill": "skill taught" },
-    { "title": "Specific real course title", "platform": "Udemy", "url": "https://www.udemy.com/course/specific-course", "duration": "X hours", "level": "Intermediate", "skill": "skill taught" },
-    { "title": "Specific real course title", "platform": "YouTube", "url": "https://www.youtube.com/results?search_query=specific+topic", "duration": "5 hours", "level": "Beginner", "skill": "skill taught" },
-    { "title": "Specific real course title", "platform": "edX", "url": "https://www.edx.org/learn/specific-topic", "duration": "8 weeks", "level": "Intermediate", "skill": "skill taught" },
-    { "title": "Specific real course title", "platform": "LinkedIn Learning", "url": "https://www.linkedin.com/learning/search?keywords=specific+topic", "duration": "4 hours", "level": "Intermediate", "skill": "skill taught" },
-    { "title": "Specific real course title", "platform": "FreeCodeCamp", "url": "https://www.freecodecamp.org/learn", "duration": "40 hours", "level": "Beginner", "skill": "skill taught" }
-  ],
-  "jobRoles": [
-    {
-      "title": "Most relevant job title for candidate",
-      "company": "${companies[0]}",
-      "matchScore": 88,
-      "requiredSkills": ["skill1", "skill2", "skill3"],
-      "missingSkills": ["missing skill 1"],
-      "applyUrl": "https://www.linkedin.com/jobs/search/?keywords=job+title+at+${companies[0].replace(/ /g, '+')}",
-      "salary": "$X,000 - $Y,000/year",
-      "location": "Remote / Hybrid",
-      "type": "Full-time"
-    },
-    {
-      "title": "Second most relevant job title",
-      "company": "${companies[1]}",
-      "matchScore": 78,
-      "requiredSkills": ["skill1", "skill2"],
-      "missingSkills": ["missing1", "missing2"],
-      "applyUrl": "https://www.linkedin.com/jobs/search/?keywords=job+title+at+${companies[1].replace(/ /g, '+')}",
-      "salary": "$X,000 - $Y,000/year",
-      "location": "On-site",
-      "type": "Full-time"
-    },
-    {
-      "title": "Third relevant job title",
-      "company": "${companies[2]}",
-      "matchScore": 70,
-      "requiredSkills": ["skill1", "skill2"],
-      "missingSkills": ["missing1", "missing2"],
-      "applyUrl": "https://www.indeed.com/jobs?q=job+title+${companies[2].replace(/ /g, '+')}",
-      "salary": "$X,000 - $Y,000/year",
-      "location": "Remote",
-      "type": "Full-time"
-    },
-    {
-      "title": "Fourth relevant job title",
-      "company": "${companies[3]}",
-      "matchScore": 62,
-      "requiredSkills": ["skill1"],
-      "missingSkills": ["missing1", "missing2", "missing3"],
-      "applyUrl": "https://www.linkedin.com/jobs/search/?keywords=job+title+${companies[3].replace(/ /g, '+')}",
-      "salary": "$X,000 - $Y,000/year",
-      "location": "Hybrid",
-      "type": "Contract"
-    },
-    {
-      "title": "Fifth relevant job title",
-      "company": "${companies[4]}",
-      "matchScore": 54,
-      "requiredSkills": ["skill1"],
-      "missingSkills": ["missing1", "missing2", "missing3"],
-      "applyUrl": "https://www.indeed.com/jobs?q=job+title+${companies[4].replace(/ /g, '+')}",
-      "salary": "$X,000 - $Y,000/year",
-      "location": "On-site",
-      "type": "Full-time"
-    }
-  ],
-  "careerRoadmap": [
-    {
-      "phase": 1,
-      "title": "Foundation Strengthening",
-      "duration": "0-2 months",
-      "description": "Address critical gaps and optimize resume for immediate applications",
-      "skills": ["skill1", "skill2"],
-      "milestones": ["Complete key certification", "Fix resume gaps", "Update LinkedIn profile"],
-      "resources": ["Coursera", "LinkedIn", "Resume templates"],
-      "status": "pending"
-    },
-    {
-      "phase": 2,
-      "title": "Skill Building",
-      "duration": "2-5 months",
-      "description": "Build missing skills and create portfolio projects",
-      "skills": ["skill3", "skill4"],
-      "milestones": ["Build 2 portfolio projects", "Earn 1 certification", "Contribute to open source"],
-      "resources": ["Udemy", "GitHub", "freeCodeCamp"],
-      "status": "pending"
-    },
-    {
-      "phase": 3,
-      "title": "Active Job Search",
-      "duration": "5-9 months",
-      "description": "Apply strategically and build professional network",
-      "skills": ["skill5", "skill6"],
-      "milestones": ["Apply to 15 companies", "Attend 3 networking events", "Get 2 referrals"],
-      "resources": ["LinkedIn", "Glassdoor", "Meetup.com"],
-      "status": "pending"
-    },
-    {
-      "phase": 4,
-      "title": "Career Growth",
-      "duration": "9-18 months",
-      "description": "Land target role and focus on performance and advancement",
-      "skills": ["skill7", "skill8"],
-      "milestones": ["Start in target role", "Complete 90-day plan", "Identify next promotion path"],
-      "resources": ["Mentorship programs", "Professional associations", "Industry conferences"],
-      "status": "pending"
-    }
-  ]
+    "extracted": [],
+    "missing": [],
+    "recommended": [],
+    "trending": []
+  }
 }
 
-SCORING RULES:
-- Be realistic and honest with scores (most resumes score 45-75, not 90+)
-- overall score should reflect actual quality
-- Personalize ALL content based specifically on the actual resume provided
-- For job companies, use EXACTLY these companies in order: ${companies.slice(0,5).join(', ')}
-- Return ONLY the JSON object, nothing else`;
+RESUME:
+${sanitizedResume}
+`;
 
-  const raw = await callAI(prompt, 4000);
-  return parseJSON(raw);
+    const raw = await callAI(
+      prompt,
+      1800
+    );
+
+    console.log(
+      'RAW AI RESPONSE:\n',
+      raw
+    );
+
+    let extractedData;
+
+    try {
+      extractedData = parseJSON(raw);
+    } catch (err) {
+      console.error(
+        'JSON PARSE ERROR:',
+        err
+      );
+
+      throw new Error(
+        'AI returned invalid response.'
+      );
+    }
+
+    /**
+     * SAFE DEFAULTS
+     */
+    extractedData.personalInfo ??= {};
+
+    extractedData.experience ??= [];
+    extractedData.education ??= [];
+    extractedData.projects ??= [];
+
+    extractedData.skillsAnalysis ??= {};
+
+    extractedData.skillsAnalysis.extracted ??=
+      [];
+
+    extractedData.skillsAnalysis.missing ??=
+      [];
+
+    extractedData.skillsAnalysis.recommended ??=
+      [];
+
+    extractedData.skillsAnalysis.trending ??=
+      [];
+
+    /**
+     * ATS SCORE
+     */
+    extractedData.atsScore =
+      calculateATSScore(
+        extractedData,
+        targetRole
+      );
+
+    /**
+     * JOBS
+     */
+    const companies =
+      getCompaniesForRole(
+        targetRole
+      );
+
+    extractedData.jobRoles =
+      companies.map(
+        (company, index) => ({
+          title:
+            targetRole ||
+            'Software Engineer',
+
+          company,
+
+          matchScore: Math.max(
+            extractedData.atsScore
+              .overall -
+              index * 7,
+            40
+          ),
+
+          requiredSkills:
+            getRoleKeywords(
+              targetRole
+            ).slice(0, 4),
+
+          missingSkills:
+            extractedData
+              .skillsAnalysis
+              .missing.slice(0, 3),
+
+          applyUrl: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
+            `${targetRole} ${company}`
+          )}`,
+
+          salary:
+            '$70,000 - $140,000/year',
+
+          location:
+            'Remote / Hybrid',
+
+          type: 'Full-time',
+        })
+      );
+
+    /**
+     * SIMPLE COURSES
+     */
+    extractedData.courseRecommendations =
+      extractedData.skillsAnalysis.missing.map(
+        (skill) => ({
+          title: `Learn ${skill}`,
+          platform: 'Coursera',
+          url: `https://www.coursera.org/search?query=${encodeURIComponent(
+            skill
+          )}`,
+          duration: '4-8 weeks',
+          level: 'Beginner',
+          skill,
+        })
+      );
+
+    return extractedData;
+  } catch (err) {
+    console.error(
+      'RESUME ANALYSIS ERROR:',
+      err
+    );
+
+    throw new Error(
+      err.message ||
+        'Resume analysis failed'
+    );
+  }
 };
 
 /**
- * Generate career roadmap
+ * ─────────────────────────────────────────────────────────────
+ * CAREER ROADMAP
+ * ─────────────────────────────────────────────────────────────
  */
-const generateCareerRoadmap = async (currentSkills, targetRole, yearsOfExperience) => {
-  const prompt = `You are an expert career coach. Create a detailed personalized roadmap.
-
-CURRENT SKILLS: ${currentSkills.length > 0 ? currentSkills.join(', ') : 'Not specified'}
-TARGET ROLE: ${targetRole}
-YEARS OF EXPERIENCE: ${yearsOfExperience}
-
-Return ONLY a valid JSON object — no markdown or extra text:
-{
-  "roadmap": [
-    {
-      "phase": 1,
-      "title": "Phase title",
-      "duration": "X-Y months",
-      "description": "What to focus on in this phase",
-      "skills": ["skill1", "skill2"],
-      "milestones": ["Milestone 1", "Milestone 2", "Milestone 3"],
-      "resources": ["Resource 1", "Resource 2"],
-      "status": "pending"
-    }
-  ],
-  "timelineTotal": "X months",
-  "successMetrics": ["Metric 1", "Metric 2", "Metric 3"],
-  "salaryProgression": [
-    { "phase": 1, "role": "Entry level title", "salary": "$X,000 - $Y,000" },
-    { "phase": 2, "role": "Mid level title", "salary": "$X,000 - $Y,000" },
-    { "phase": 3, "role": "Senior level title", "salary": "$X,000 - $Y,000" }
-  ]
-}
-Exactly 4 phases. Return ONLY the JSON.`;
-
-  const raw = await callAI(prompt, 2000);
-  return parseJSON(raw);
-};
+const generateCareerRoadmap =
+  async (
+    currentSkills,
+    targetRole,
+    yearsOfExperience
+  ) => {
+    return {
+      roadmap: [
+        {
+          phase: 1,
+          title:
+            'Foundation Strengthening',
+          duration: '0-2 months',
+          description:
+            'Improve fundamentals and resume quality.',
+          skills:
+            currentSkills.slice(0, 3),
+          milestones: [
+            'Update resume',
+            'Improve LinkedIn',
+            'Complete certification',
+          ],
+          resources: [
+            'Coursera',
+            'YouTube',
+          ],
+          status: 'pending',
+        },
+        {
+          phase: 2,
+          title: 'Skill Building',
+          duration: '2-5 months',
+          description:
+            'Build projects and improve technical skills.',
+          skills:
+            currentSkills.slice(0, 5),
+          milestones: [
+            'Build projects',
+            'Practice DSA',
+            'Deploy portfolio',
+          ],
+          resources: [
+            'GitHub',
+            'freeCodeCamp',
+          ],
+          status: 'pending',
+        },
+      ],
+    };
+  };
 
 /**
- * Job recommendations with real companies
+ * ─────────────────────────────────────────────────────────────
+ * JOB RECOMMENDATIONS
+ * ─────────────────────────────────────────────────────────────
  */
-const getJobRecommendations = async (skills, targetRole, location = 'Remote') => {
-  const companies = getCompaniesForRole(targetRole);
+const getJobRecommendations =
+  async (
+    skills,
+    targetRole,
+    location = 'Remote'
+  ) => {
+    const companies =
+      getCompaniesForRole(
+        targetRole
+      );
 
-  const prompt = `You are a job placement expert. Recommend real job opportunities.
+    return {
+      jobs: companies.map(
+        (company, index) => ({
+          title: targetRole,
+          company,
 
-CANDIDATE SKILLS: ${skills.length > 0 ? skills.join(', ') : 'General skills'}
-TARGET ROLE: ${targetRole || 'Software Engineer'}
-PREFERRED LOCATION: ${location}
-USE THESE REAL COMPANIES: ${companies.join(', ')}
+          matchScore:
+            90 - index * 8,
 
-Return ONLY a valid JSON object — no markdown or extra text:
-{
-  "jobs": [
-    {
-      "title": "Specific job title",
-      "company": "One of the companies listed above",
-      "matchScore": 90,
-      "requiredSkills": ["skill1", "skill2", "skill3"],
-      "missingSkills": ["gap1"],
-      "applyUrl": "https://www.linkedin.com/jobs/search/?keywords=job+title",
-      "salary": "$X,000 - $Y,000/year",
-      "location": "Remote / City / Hybrid",
-      "type": "Full-time",
-      "description": "2-sentence role description",
-      "postedDate": "X days ago"
-    }
-  ]
-}
-Provide exactly 8 jobs using the real companies listed. Sort by matchScore descending. Return ONLY the JSON.`;
+          requiredSkills:
+            getRoleKeywords(
+              targetRole
+            ),
 
-  const raw = await callAI(prompt, 2000);
-  return parseJSON(raw);
+          missingSkills: [],
+
+          applyUrl: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
+            `${targetRole} ${company}`
+          )}`,
+
+          salary:
+            '$80,000 - $150,000/year',
+
+          location,
+
+          type: 'Full-time',
+
+          description:
+            'Relevant role based on candidate skills.',
+
+          postedDate: `${index + 1} days ago`,
+        })
+      ),
+    };
+  };
+
+module.exports = {
+  analyzeResume,
+  generateCareerRoadmap,
+  getJobRecommendations,
 };
-
-module.exports = { analyzeResume, generateCareerRoadmap, getJobRecommendations };

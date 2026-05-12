@@ -76,9 +76,23 @@ const login = async (req, res) => {
 
 // @desc    Get current user
 // @route   GET /api/auth/me
-const getMe = async (req, res) => {
-  const user = await User.findById(req.user._id).populate('resumes');
-  res.json({ success: true, user });
+const getMe = async (
+  req,
+  res
+) => {
+  try {
+    const user =
+      await User.findById(
+        req.user.id
+      ).select('-password');
+
+    res.json({ user });
+  } catch (error) {
+    res.status(500).json({
+      message:
+        'Failed to fetch user',
+    });
+  }
 };
 
 // @desc    Update user profile
